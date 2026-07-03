@@ -2,7 +2,7 @@
 
 ## Architectur Diagram
 
-![System Architecture Diagram](../assets/polyglot-e-commerce-platform.drawio.svg)
+![System Architecture Diagram](./assets/polyglot-e-commerce-platform.drawio.svg)
 
 ## Technology Stack
 
