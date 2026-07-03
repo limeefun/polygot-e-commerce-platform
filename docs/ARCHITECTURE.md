@@ -1,6 +1,6 @@
 # System Architecture
 
-## Architectur Diagram
+## Architecture Diagram
 
 ![System Architecture Diagram](./assets/polyglot-e-commerce-platform.drawio.svg)
 
