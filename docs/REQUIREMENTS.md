@@ -2,7 +2,7 @@
 
 ## Problem Statement
 
-Build a production ready system that demonstrates senior full stack engineering capabilities and learning AI software engineering by building.
+Build a production ready system that demonstrates senior full stack engineering and AI software engineering capabilities.
 
 ## MVP Scope
 
