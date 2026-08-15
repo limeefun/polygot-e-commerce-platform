@@ -1,0 +1,895 @@
+openapi: 3.1.0
+
+info:
+  title: Catalog Service API
+  version: 1.0.0
+  description: |
+    Manages products, categories, and inventory for the e-commerce platform.
+
+    ## Auth
+    - Public endpoints: no auth required.
+    - Admin endpoints (`/admin/*`): require JWT with `role: admin`.
+    - Internal endpoints (`/internal/*`): require service-to-service JWT issued by
+      the Auth service. These routes are NOT exposed through the public API gateway.
+
+    ## Pagination
+    All list endpoints use **cursor-based pagination** (not offset).
+    Pass `cursor` from `pagination.nextCursor` in the previous response.
+    Offset pagination is not supported — it produces inconsistent results under
+    concurrent writes and degrades at high page numbers.
+
+    ## Versioning
+    All routes are prefixed with `/v1`. Breaking changes introduce a new prefix.
+
+    ## Error responses
+    All errors follow RFC 7807 (`application/problem+json`).
+    See the shared error standard document for the full schema.
+
+servers:
+  - url: https://api.yourproject.com/v1/catalog
+    description: Production
+  - url: https://api.dev.yourproject.com/v1/catalog
+    description: Development
+  - url: http://localhost:3001
+    description: Local
+
+tags:
+  - name: Products
+    description: Public product browsing
+  - name: Categories
+    description: Public category browsing
+  - name: Admin — Products
+    description: Product management (admin only)
+  - name: Admin — Inventory
+    description: Inventory management (admin only)
+  - name: Internal
+    description: Service-to-service endpoints (not exposed publicly)
+
+# ─────────────────────────────────────────────
+# PATHS
+# ─────────────────────────────────────────────
+paths:
+  # ── PUBLIC: PRODUCTS ──────────────────────
+
+  /products:
+    get:
+      operationId: listProducts
+      tags: [Products]
+      summary: List products
+      description: |
+        Returns a paginated list of ACTIVE products.
+        Supports filtering by category (includes subcategories via path prefix match),
+        price range, and free-text keyword search (Postgres full-text — not semantic).
+      parameters:
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/LimitParam"
+        - name: categoryId
+          in: query
+          schema: { type: string, format: uuid }
+          description: Filter by category. Includes all subcategory products.
+        - name: minPrice
+          in: query
+          schema: { type: integer, minimum: 0 }
+          description: Minimum price in smallest currency unit (e.g. pence).
+        - name: maxPrice
+          in: query
+          schema: { type: integer, minimum: 0 }
+          description: Maximum price in smallest currency unit.
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 200 }
+          description: Keyword search against product name and description.
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [created_at_desc, price_asc, price_desc, name_asc]
+            default: created_at_desc
+      responses:
+        "200":
+          description: Paginated product list
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductListResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /products/{productId}:
+    get:
+      operationId: getProduct
+      tags: [Products]
+      summary: Get a single product with all variants
+      parameters:
+        - $ref: "#/components/parameters/ProductIdParam"
+      responses:
+        "200":
+          description: Product found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductDetail" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /products/{productId}/variants:
+    get:
+      operationId: listProductVariants
+      tags: [Products]
+      summary: List all variants for a product
+      parameters:
+        - $ref: "#/components/parameters/ProductIdParam"
+      responses:
+        "200":
+          description: List of variants
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/ProductVariant" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  # ── PUBLIC: CATEGORIES ────────────────────
+
+  /categories:
+    get:
+      operationId: listCategories
+      tags: [Categories]
+      summary: List all categories as a flat list (tree structure in parentId)
+      responses:
+        "200":
+          description: Category list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/Category" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /categories/{categoryId}:
+    get:
+      operationId: getCategory
+      tags: [Categories]
+      summary: Get a single category
+      parameters:
+        - $ref: "#/components/parameters/CategoryIdParam"
+      responses:
+        "200":
+          description: Category found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Category" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /categories/{categoryId}/products:
+    get:
+      operationId: listProductsByCategory
+      tags: [Categories]
+      summary: List products in a category (includes all subcategories)
+      parameters:
+        - $ref: "#/components/parameters/CategoryIdParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/LimitParam"
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [created_at_desc, price_asc, price_desc, name_asc]
+            default: created_at_desc
+      responses:
+        "200":
+          description: Paginated product list
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductListResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  # ── ADMIN: PRODUCTS ───────────────────────
+
+  /admin/products:
+    post:
+      operationId: createProduct
+      tags: [Admin — Products]
+      summary: Create a new product
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateProductRequest" }
+      responses:
+        "201":
+          description: Product created
+          headers:
+            Location:
+              description: URL of the new product
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /admin/products/{productId}:
+    put:
+      operationId: updateProduct
+      tags: [Admin — Products]
+      summary: Update a product (full replacement of mutable fields)
+      description: |
+        Slug is immutable and will be ignored if included in the request body.
+        To change a product's category, include the new `categoryId`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ProductIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateProductRequest" }
+      responses:
+        "200":
+          description: Product updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+    delete:
+      operationId: archiveProduct
+      tags: [Admin — Products]
+      summary: Archive a product (soft delete — sets status to ARCHIVED)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ProductIdParam"
+      responses:
+        "204":
+          description: Product archived successfully
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Cannot archive — product has pending inventory reservations
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /admin/products/{productId}/variants:
+    post:
+      operationId: createVariant
+      tags: [Admin — Products]
+      summary: Add a variant to an existing product
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ProductIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateVariantRequest" }
+      responses:
+        "201":
+          description: Variant created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductVariant" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /admin/products/{productId}/variants/{variantId}:
+    put:
+      operationId: updateVariant
+      tags: [Admin — Products]
+      summary: Update a product variant
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ProductIdParam"
+        - $ref: "#/components/parameters/VariantIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateVariantRequest" }
+      responses:
+        "200":
+          description: Variant updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductVariant" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  # ── ADMIN: INVENTORY ─────────────────────
+
+  /admin/inventory/{variantId}/restock:
+    put:
+      operationId: restockInventory
+      tags: [Admin — Inventory]
+      summary: Set inventory on-hand quantity (restock or correct)
+      description: |
+        Sets `quantity_on_hand` to the provided value. This is an absolute set,
+        not an increment — prevents race conditions on concurrent restock calls.
+        Cannot set below current `quantity_reserved`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/VariantIdParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quantityOnHand]
+              properties:
+                quantityOnHand:
+                  type: integer
+                  minimum: 0
+                  description: New absolute on-hand quantity
+                warehouseLocation:
+                  type: string
+                  maxLength: 100
+      responses:
+        "200":
+          description: Inventory updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InventoryState" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Cannot set quantity below current reserved amount
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  # ── INTERNAL: SERVICE-TO-SERVICE ─────────
+
+  /internal/inventory/reserve:
+    post:
+      operationId: reserveInventory
+      tags: [Internal]
+      summary: Reserve inventory for an order (called by Orders service)
+      description: |
+        Idempotent: if a reservation with the same `orderId` + `variantId`
+        already exists and is PENDING or CONFIRMED, returns 200 with the
+        existing reservation — does not create a duplicate.
+
+        Responds synchronously. The Orders service must treat a non-200
+        response as a saga failure and abort checkout.
+      security: [{ serviceAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+          description: Must be the orderId. Used for deduplication.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReserveInventoryRequest" }
+      responses:
+        "200":
+          description: Reservation created or existing reservation returned
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReservationResponse" }
+        "409":
+          description: Insufficient stock — `quantityAvailable` < requested quantity
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /internal/inventory/release:
+    post:
+      operationId: releaseInventory
+      tags: [Internal]
+      summary: Release a reservation (order payment failed or order cancelled)
+      description: |
+        Idempotent: releasing an already-RELEASED or EXPIRED reservation returns 200.
+        A CONFIRMED reservation cannot be released — returns 409.
+      security: [{ serviceAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReleaseInventoryRequest" }
+      responses:
+        "200":
+          description: Reservation released
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReservationResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Cannot release a CONFIRMED reservation
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /internal/inventory/confirm-reservation:
+    post:
+      operationId: confirmReservation
+      tags: [Internal]
+      summary: Confirm reservation and decrement on-hand quantity (order paid)
+      description: |
+        Transitions a PENDING reservation to CONFIRMED and atomically decrements
+        `quantity_on_hand` by the reserved quantity.
+        Idempotent: confirming an already-CONFIRMED reservation returns 200.
+      security: [{ serviceAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConfirmReservationRequest" }
+      responses:
+        "200":
+          description: Reservation confirmed, inventory decremented
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReservationResponse" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Reservation is RELEASED or EXPIRED — cannot confirm
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /health:
+    get:
+      operationId: healthCheck
+      tags: [Internal]
+      summary: Liveness + readiness probe
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  db: { type: string, example: ok }
+                  uptime: { type: number }
+        "503":
+          description: Service is unhealthy (DB unreachable etc.)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: degraded }
+                  db: { type: string, example: unreachable }
+
+# ─────────────────────────────────────────────
+# COMPONENTS
+# ─────────────────────────────────────────────
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT issued by the Auth service. Must contain `role` claim.
+    serviceAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Service-to-service JWT. Validated by checking `iss` and `aud` claims.
+
+  parameters:
+    ProductIdParam:
+      name: productId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    VariantIdParam:
+      name: variantId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CategoryIdParam:
+      name: categoryId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CursorParam:
+      name: cursor
+      in: query
+      schema: { type: string }
+      description: Opaque cursor from previous response's `pagination.nextCursor`.
+    LimitParam:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  responses:
+    BadRequest:
+      description: Malformed request
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    Unauthorized:
+      description: Missing or invalid auth token
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    Forbidden:
+      description: Authenticated but insufficient permissions
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    NotFound:
+      description: Resource not found
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    Conflict:
+      description: State conflict (duplicate SKU, slug collision, etc.)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    ValidationError:
+      description: Request body failed validation
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ValidationProblemDetail" }
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  schemas:
+    # ── SHARED ────────────────────────────
+
+    Money:
+      type: object
+      required: [amount, currency]
+      properties:
+        amount:
+          type: integer
+          description: Value in smallest currency unit (e.g. 2999 = £29.99)
+          example: 2999
+        currency:
+          type: string
+          pattern: "^[A-Z]{3}$"
+          description: ISO 4217 currency code
+          example: GBP
+
+    ProblemDetail:
+      type: object
+      required: [type, title, status, detail, instance, trace_id, timestamp]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        trace_id: { type: string }
+        timestamp: { type: string, format: date-time }
+        errors:
+          type: array
+          nullable: true
+          items: { $ref: "#/components/schemas/ValidationFieldError" }
+
+    ValidationProblemDetail:
+      allOf:
+        - $ref: "#/components/schemas/ProblemDetail"
+        - type: object
+          properties:
+            errors:
+              type: array
+              items: { $ref: "#/components/schemas/ValidationFieldError" }
+
+    ValidationFieldError:
+      type: object
+      required: [field, message, code]
+      properties:
+        field: { type: string }
+        message: { type: string }
+        code: { type: string }
+
+    Pagination:
+      type: object
+      required: [limit, hasMore]
+      properties:
+        limit: { type: integer }
+        hasMore: { type: boolean }
+        nextCursor: { type: string, nullable: true }
+        total:
+          type: integer
+          nullable: true
+          description: Total count (expensive — only returned when explicitly requested)
+
+    # ── CATEGORY ──────────────────────────
+
+    Category:
+      type: object
+      required: [id, name, slug, depth, path, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        parentId: { type: string, format: uuid, nullable: true }
+        depth: { type: integer, minimum: 0, maximum: 3 }
+        path: { type: string, example: clothing.mens.tops }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    # ── PRODUCT ───────────────────────────
+
+    ProductSummary:
+      description: Lightweight product representation for list views
+      type: object
+      required:
+        [
+          id,
+          name,
+          slug,
+          status,
+          categoryId,
+          primaryImage,
+          lowestPrice,
+          createdAt,
+        ]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        status: { type: string, enum: [DRAFT, ACTIVE, ARCHIVED] }
+        categoryId: { type: string, format: uuid }
+        primaryImage: { $ref: "#/components/schemas/ProductImage" }
+        lowestPrice: { $ref: "#/components/schemas/Money" }
+        createdAt: { type: string, format: date-time }
+
+    ProductDetail:
+      description: Full product with all variants, images, and attributes
+      allOf:
+        - $ref: "#/components/schemas/ProductSummary"
+        - type: object
+          required: [description, variants, images, attributes, updatedAt]
+          properties:
+            description: { type: string }
+            variants:
+              type: array
+              items: { $ref: "#/components/schemas/ProductVariant" }
+            images:
+              type: array
+              items: { $ref: "#/components/schemas/ProductImage" }
+            attributes:
+              type: array
+              items: { $ref: "#/components/schemas/ProductAttribute" }
+            updatedAt: { type: string, format: date-time }
+
+    ProductImage:
+      type: object
+      required: [id, url, altText, position, isPrimary]
+      properties:
+        id: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        altText: { type: string }
+        position: { type: integer }
+        isPrimary: { type: boolean }
+
+    ProductAttribute:
+      type: object
+      required: [key, value]
+      properties:
+        id: { type: string, format: uuid }
+        key: { type: string }
+        value: { type: string }
+
+    ProductVariant:
+      type: object
+      required: [id, sku, price, options, isActive, inventory]
+      properties:
+        id: { type: string, format: uuid }
+        sku: { type: string }
+        price: { $ref: "#/components/schemas/Money" }
+        compareAtPrice: { $ref: "#/components/schemas/Money" }
+        options:
+          type: object
+          additionalProperties: { type: string }
+          example: { size: L, colour: red }
+        weightGrams: { type: integer, nullable: true }
+        isActive: { type: boolean }
+        inventory: { $ref: "#/components/schemas/InventoryState" }
+
+    InventoryState:
+      type: object
+      required: [quantityOnHand, quantityReserved, quantityAvailable]
+      properties:
+        quantityOnHand: { type: integer, minimum: 0 }
+        quantityReserved: { type: integer, minimum: 0 }
+        quantityAvailable: { type: integer, minimum: 0 }
+        reorderPoint: { type: integer }
+        warehouseLocation: { type: string, nullable: true }
+
+    ProductListResponse:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/ProductSummary" }
+        pagination: { $ref: "#/components/schemas/Pagination" }
+
+    # ── REQUEST BODIES ────────────────────
+
+    CreateProductRequest:
+      type: object
+      required: [name, description, categoryId, variants]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        description:
+          type: string
+          maxLength: 10000
+        categoryId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [DRAFT, ACTIVE]
+          default: DRAFT
+        variants:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/CreateVariantRequest" }
+        images:
+          type: array
+          items: { $ref: "#/components/schemas/CreateImageRequest" }
+        attributes:
+          type: array
+          items:
+            type: object
+            required: [key, value]
+            properties:
+              key: { type: string, maxLength: 100 }
+              value: { type: string, maxLength: 500 }
+
+    UpdateProductRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        description: { type: string, maxLength: 10000 }
+        categoryId: { type: string, format: uuid }
+        status: { type: string, enum: [DRAFT, ACTIVE, ARCHIVED] }
+        attributes:
+          type: array
+          items:
+            type: object
+            required: [key, value]
+            properties:
+              key: { type: string }
+              value: { type: string }
+
+    CreateVariantRequest:
+      type: object
+      required: [sku, price]
+      properties:
+        sku:
+          type: string
+          minLength: 1
+          maxLength: 100
+          pattern: '^[A-Z0-9\-_]+$'
+          description: Uppercase alphanumeric with hyphens/underscores only
+        price: { $ref: "#/components/schemas/Money" }
+        compareAtPrice:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          nullable: true
+        options:
+          type: object
+          additionalProperties: { type: string }
+        weightGrams:
+          type: integer
+          minimum: 0
+          nullable: true
+        initialStock:
+          type: integer
+          minimum: 0
+          default: 0
+          description: Sets `quantity_on_hand` on creation. Defaults to 0.
+
+    UpdateVariantRequest:
+      type: object
+      properties:
+        price:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+        compareAtPrice:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          nullable: true
+        options:
+          type: object
+          additionalProperties: { type: string }
+        weightGrams:
+          type: integer
+          nullable: true
+        isActive: { type: boolean }
+
+    CreateImageRequest:
+      type: object
+      required: [url, altText]
+      properties:
+        url: { type: string, format: uri }
+        altText: { type: string, maxLength: 255 }
+        position: { type: integer, minimum: 0, default: 0 }
+        isPrimary: { type: boolean, default: false }
+
+    ReserveInventoryRequest:
+      type: object
+      required: [orderId, variantId, quantity]
+      properties:
+        orderId:
+          type: string
+          format: uuid
+          description: Must match the Idempotency-Key header
+        variantId:
+          type: string
+          format: uuid
+        quantity:
+          type: integer
+          minimum: 1
+
+    ReleaseInventoryRequest:
+      type: object
+      required: [orderId, variantId]
+      properties:
+        orderId: { type: string, format: uuid }
+        variantId: { type: string, format: uuid }
+
+    ConfirmReservationRequest:
+      type: object
+      required: [orderId, variantId]
+      properties:
+        orderId: { type: string, format: uuid }
+        variantId: { type: string, format: uuid }
+
+    ReservationResponse:
+      type: object
+      required: [reservationId, orderId, variantId, quantity, status, expiresAt]
+      properties:
+        reservationId: { type: string, format: uuid }
+        orderId: { type: string, format: uuid }
+        variantId: { type: string, format: uuid }
+        quantity: { type: integer }
+        status: { type: string, enum: [PENDING, CONFIRMED, RELEASED, EXPIRED] }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        inventory: { $ref: "#/components/schemas/InventoryState" }
